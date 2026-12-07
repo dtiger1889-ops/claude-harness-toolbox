@@ -9,7 +9,9 @@
 # a successful tool_result, whose line ranges together cover the whole file, anywhere after the
 # session's last /clear (a Read before a compaction still counts). So an errored Read, a
 # one-chunk partial Read, a Read of another project's CHECKPOINT.md or of CHECKPOINT.md.bak
-# does not orient.
+# does not orient. A Read's range is the lines its tool_result actually returned, not the
+# offset/limit it asked for, so a cut-off result (it stops before the end of the file, or it
+# carries an "Output too large" / persisted-output notice) does not orient either.
 #
 # Re-issuing a blocked call does NOT pass by default: a self-judged "this is a one-shot, I can
 # skip orientation" escape is the exact shortcut the gate exists to stop. To restore the older
@@ -75,24 +77,46 @@ function Get-ReadUses([string[]]$Lines, [int]$Start) {
     return ,$out.ToArray()
 }
 
-function Test-ToolResultOk([string[]]$Lines, [int]$From, [string]$ToolUseId) {
-    # True when a tool_result for $ToolUseId sits after line $From and is not an error.
-    if ([string]::IsNullOrWhiteSpace($ToolUseId)) { return $false }
-    for ($i = [Math]::Max(0, $From + 1); $i -lt $Lines.Count; $i++) {
-        $l = $Lines[$i]
-        if ($l.IndexOf($ToolUseId, [StringComparison]::Ordinal) -lt 0) { continue }
-        if ($l.IndexOf('"tool_result"', [StringComparison]::Ordinal) -lt 0) { continue }
-        $r = $null
-        try { $r = $l | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-        $blocks = @()
-        if ("$($r.type)" -eq 'tool_result') { $blocks = @($r) }
-        elseif ($r.message -and $r.message.content -and $r.message.content -isnot [string]) { $blocks = @($r.message.content) }
-        foreach ($b in $blocks) {
-            if ($null -eq $b -or $b -is [string]) { continue }
-            if ("$($b.type)" -eq 'tool_result' -and "$($b.tool_use_id)" -ceq $ToolUseId) { return (-not ($b.is_error -eq $true)) }
+function Get-ReadReturnedRange([string[]]$Lines, [int]$From, [string]$ToolUseId) {
+    # The lines a Read's tool_result really returned, as @{ S; E; T }: first and last numbered line of
+    # the body ("N<tab>" or the older "N<arrow>" form) and T = the file's length when read
+    # (toolUseResult.file.totalLines, 0 when absent). $null when there is no successful result or the
+    # body carries a persisted-output notice (a cut-off preview). A successful body with no numbered
+    # line gives S=1, E=0: it covers only an empty file.
+    try {
+        if ($null -eq $Lines -or [string]::IsNullOrWhiteSpace($ToolUseId)) { return $null }
+        $numbered = '^\s*(\d+)(?:\t|' + [char]0x2192 + ')'
+        for ($i = [Math]::Max(0, $From + 1); $i -lt $Lines.Count; $i++) {
+            $l = $Lines[$i]
+            if ($l.IndexOf($ToolUseId, [StringComparison]::Ordinal) -lt 0) { continue }
+            if ($l.IndexOf('"tool_result"', [StringComparison]::Ordinal) -lt 0) { continue }
+            $r = $null
+            try { $r = $l | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            $blocks = @()
+            if ("$($r.type)" -eq 'tool_result') { $blocks = @($r) }
+            elseif ($r.message -and $r.message.content -and $r.message.content -isnot [string]) { $blocks = @($r.message.content) }
+            foreach ($b in $blocks) {
+                if ($null -eq $b -or $b -is [string]) { continue }
+                if ("$($b.type)" -ne 'tool_result' -or "$($b.tool_use_id)" -cne $ToolUseId) { continue }
+                if ($b.is_error -eq $true) { return $null }
+                $text = ''
+                if ($b.content -is [string]) { $text = $b.content }
+                else { foreach ($c in @($b.content)) { if ($null -ne $c -and $c -isnot [string] -and "$($c.type)" -eq 'text') { $text += "$($c.text)`n" } } }
+                [long]$s = 0; [long]$e = 0
+                foreach ($tl in ($text -split "`r?`n")) {
+                    $m = [regex]::Match($tl, $numbered)
+                    if ($m.Success) { $n = [long]$m.Groups[1].Value; if ($s -eq 0) { $s = $n }; if ($n -gt $e) { $e = $n } }
+                    elseif ($tl.IndexOf('<persisted-output>', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                            $tl.IndexOf('Output too large', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $null }
+                }
+                [long]$t = 0
+                try { if ($null -ne $r.toolUseResult -and $null -ne $r.toolUseResult.file -and $null -ne $r.toolUseResult.file.totalLines) { $t = [long]$r.toolUseResult.file.totalLines } } catch { $t = 0 }
+                if ($s -eq 0) { return @{ S = [long]1; E = [long]0; T = $t } }
+                return @{ S = $s; E = $e; T = $t }
+            }
         }
-    }
-    return $false
+        return $null
+    } catch { return $null }
 }
 
 try {
@@ -140,23 +164,22 @@ try {
             $full = ''
             try { $full = [IO.Path]::GetFullPath($fp) } catch { continue }
             if (-not [string]::Equals($full, $want, [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if (-not (Test-ToolResultOk $lines $u.Index $u.Id)) { continue }
-            # Range [offset, offset+limit-1]; offset defaults to 1, a missing limit means the
-            # Read tool's default of 2000 lines.
-            [long]$off = 1; [long]$end = 0
-            try {
-                if ($null -ne $u.Input.offset) { $off = [Math]::Max([long]1, [long]$u.Input.offset) }
-                $end = $off + 2000 - 1
-                if ($null -ne $u.Input.limit) { $end = $off + [long]$u.Input.limit - 1 }
-            } catch { continue }
-            [void]$ranges.Add([pscustomobject]@{ S = $off; E = $end })
+            # Range = the lines the result returned, never the requested offset/limit: a cut-off
+            # result must not count as a full read.
+            $rr = Get-ReadReturnedRange $lines $u.Index $u.Id
+            if ($null -eq $rr) { continue }
+            [void]$ranges.Add([pscustomobject]@{ S = $rr.S; E = $rr.E; T = $rr.T })
         }
         if ($ranges.Count -gt 0) {
             [long]$total = ([IO.File]::ReadAllLines($cpPath)).Count
             [long]$next = 1   # first line not yet covered
             foreach ($rg in @($ranges | Sort-Object S)) {
                 if ($rg.S -gt $next) { break }
-                if ($rg.E -ge $total) { $next = $total + 1; break }
+                # End of file = its length when that Read ran (so a later edit that grows the file
+                # does not un-orient the session); the current length when the result does not say.
+                [long]$eof = $total
+                if ($rg.T -gt 0) { $eof = $rg.T }
+                if ($rg.E -ge $eof) { $next = $total + 1; break }
                 if ($rg.E -ge $next) { $next = $rg.E + 1 }
             }
             if ($next -gt $total) { $oriented = $true }

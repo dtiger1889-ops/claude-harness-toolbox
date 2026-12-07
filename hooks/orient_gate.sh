@@ -3,7 +3,10 @@
 # Mirrors orient_gate.ps1: blocks (exit 2) every world-changing action of a session until the
 # NEAREST CHECKPOINT.md (at or above cwd) has been read this session. Read only counts when each
 # Read call got a successful tool_result and the Reads' line ranges together cover the whole
-# file, after the session's last /clear (a Read before a compaction still counts). Re-issuing a
+# file, after the session's last /clear (a Read before a compaction still counts). A Read's range
+# is the lines its tool_result actually returned, not the offset/limit it asked for, so a cut-off
+# result (stops before the end of the file, or carries an "Output too large" / persisted-output
+# notice) does not count. Re-issuing a
 # blocked call does not pass; set ORIENT_GATE_BLOCK_ONCE=1 for the older block-once behaviour.
 # Fails OPEN on any error.
 # NOTE: a port of the maintainer's Windows-tested PowerShell version; it has NOT been verified
@@ -45,8 +48,11 @@ canon() { d="$(dirname -- "$1")"; b="$(basename -- "$1")"; (cd -- "$d" 2>/dev/nu
 oriented=0
 if [ -n "$tp" ] && [ -f "$tp" ]; then
   want="$(canon "$cp")"
-  # One "path<TAB>offset<TAB>limit" row per Read tool_use after the last /clear whose
-  # tool_result exists and is not an error.
+  # One "path<TAB>first<TAB>last<TAB>total" row per Read tool_use after the last /clear whose
+  # tool_result exists, is not an error and carries no persisted-output notice: first and last
+  # are the numbered lines the result body returned ("N<tab>" or the older "N<arrow>" form;
+  # none -> 1 and 0), total is toolUseResult.file.totalLines (the file's length when read; 0
+  # when absent).
   reads="$(jq -R -s -r '
     [split("\n")[] | (try fromjson catch null)] as $rows
     | ([$rows | to_entries[]
@@ -58,23 +64,35 @@ if [ -n "$tp" ] && [ -f "$tp" ]; then
                   elif .type == "tool_use" or .type == "tool_result" then [.]
                   elif ((.message.content? | type) == "array") then .message.content
                   else [] end;
-      ([$rows[$start:][] | select(. != null) | blocks[]
+      def numre: "^\\s*(?<n>[0-9]+)(\t|→)";
+      ([$rows[$start:][] | select(. != null) | . as $row | blocks[]
         | select(type == "object" and .type == "tool_result")
-        | {key: ((.tool_use_id // "") | tostring), value: (.is_error != true)}] | from_entries) as $ok
+        | {key: ((.tool_use_id // "") | tostring),
+           value: (if .is_error == true then null else
+             ((if (.content | type) == "string" then .content
+               elif (.content | type) == "array" then ([.content[] | select(type == "object" and .type == "text") | (.text // "")] | join("\n"))
+               else "" end) | split("\n")) as $ls
+             | ([$ls[] | (capture(numre) // empty) | .n | tonumber]) as $nums
+             | if any($ls[]; (test(numre) | not) and (ascii_downcase | contains("<persisted-output>") or contains("output too large"))) then null
+               else {s: (if ($nums | length) == 0 then 1 else $nums[0] end),
+                     e: (if ($nums | length) == 0 then 0 else ($nums | max) end),
+                     t: ((($row.toolUseResult? // {}) | .file? // {} | .totalLines? // 0) | tonumber? // 0)} end
+           end)}] | from_entries) as $res
     | $rows[$start:][] | select(. != null) | blocks[]
     | select(type == "object" and .type == "tool_use" and .name == "Read")
-    | select(($ok[(.id // "") | tostring] // false) == true)
-    | [(.input.file_path // ""), ((.input.offset // 1) | tostring), ((.input.limit // "") | tostring)]
+    | ($res[(.id // "") | tostring] // null) as $rr
+    | select($rr != null)
+    | [(.input.file_path // ""), ($rr.s | tostring), ($rr.e | tostring), ($rr.t | tostring)]
     | @tsv' "$tp" 2>/dev/null)"
   ranges=""
-  while IFS="$(printf '\t')" read -r fp off lim; do
+  while IFS="$(printf '\t')" read -r fp s e t; do
     [ -n "$fp" ] || continue
     case "$fp" in *[Cc][Hh][Ee][Cc][Kk][Pp][Oo][Ii][Nn][Tt].[Mm][Dd]) ;; *) continue ;; esac
     [ "$(canon "$fp")" = "$want" ] || continue
-    case "$off" in ''|*[!0-9]*) off=1 ;; esac
-    [ "$off" -lt 1 ] && off=1
-    case "$lim" in ''|*[!0-9]*) lim=2000 ;; esac      # the Read tool's default is 2000 lines
-    ranges="$ranges$off $((off + lim - 1))
+    case "$s" in ''|*[!0-9]*) continue ;; esac
+    case "$e" in ''|*[!0-9]*) continue ;; esac
+    case "$t" in ''|*[!0-9]*) t=0 ;; esac
+    ranges="$ranges$s $e $t
 "
   done <<EOF
 $reads
@@ -82,10 +100,13 @@ EOF
   if [ -n "$ranges" ]; then
     total="$(awk 'END { print NR }' "$cp")"
     next=1                                            # first line not yet covered
-    while read -r s e; do
+    while read -r s e t; do
       [ -n "$s" ] || continue
       [ "$s" -gt "$next" ] && break
-      if [ "$e" -ge "$total" ]; then next=$((total + 1)); break; fi
+      # End of file = its length when that Read ran (a later edit that grows the file does not
+      # un-orient the session); the current length when the result does not say.
+      eof="$total"; [ "${t:-0}" -gt 0 ] && eof="$t"
+      if [ "$e" -ge "$eof" ]; then next=$((total + 1)); break; fi
       [ "$e" -ge "$next" ] && next=$((e + 1))
     done <<EOF
 $(printf '%s' "$ranges" | sort -n -k1,1)
