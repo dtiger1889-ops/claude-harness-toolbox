@@ -48,11 +48,11 @@ canon() { d="$(dirname -- "$1")"; b="$(basename -- "$1")"; (cd -- "$d" 2>/dev/nu
 oriented=0
 if [ -n "$tp" ] && [ -f "$tp" ]; then
   want="$(canon "$cp")"
-  # One "path<TAB>first<TAB>last<TAB>total" row per Read tool_use after the last /clear whose
-  # tool_result exists, is not an error and carries no persisted-output notice: first and last
-  # are the numbered lines the result body returned ("N<tab>" or the older "N<arrow>" form;
-  # none -> 1 and 0), total is toolUseResult.file.totalLines (the file's length when read; 0
-  # when absent).
+  # One "path<TAB>first<TAB>last<TAB>total" row per contiguous run of numbered lines that a Read
+  # tool_use after the last /clear returned, when its tool_result exists, is not an error and
+  # carries no persisted-output notice ("N<tab>" or the older "N<arrow>" form; a gap leaves the
+  # missing lines unread; none -> 1 and 0), total is toolUseResult.file.totalLines (the file's
+  # length when read; 0 when absent).
   reads="$(jq -R -s -r '
     [split("\n")[] | (try fromjson catch null)] as $rows
     | ([$rows | to_entries[]
@@ -73,16 +73,17 @@ if [ -n "$tp" ] && [ -f "$tp" ]; then
                elif (.content | type) == "array" then ([.content[] | select(type == "object" and .type == "text") | (.text // "")] | join("\n"))
                else "" end) | split("\n")) as $ls
              | ([$ls[] | (capture(numre) // empty) | .n | tonumber]) as $nums
+             | ((($row.toolUseResult? // {}) | .file? // {} | .totalLines? // 0) | tonumber? // 0) as $t
              | if any($ls[]; (test(numre) | not) and (ascii_downcase | contains("<persisted-output>") or contains("output too large"))) then null
-               else {s: (if ($nums | length) == 0 then 1 else $nums[0] end),
-                     e: (if ($nums | length) == 0 then 0 else ($nums | max) end),
-                     t: ((($row.toolUseResult? // {}) | .file? // {} | .totalLines? // 0) | tonumber? // 0)} end
+               elif ($nums | length) == 0 then [{s: 1, e: 0, t: $t}]
+               else reduce $nums[] as $n ([]; if length > 0 and .[length - 1].e + 1 == $n
+                                               then .[length - 1].e = $n else . + [{s: $n, e: $n, t: $t}] end) end
            end)}] | from_entries) as $res
     | $rows[$start:][] | select(. != null) | blocks[]
     | select(type == "object" and .type == "tool_use" and .name == "Read")
-    | ($res[(.id // "") | tostring] // null) as $rr
-    | select($rr != null)
-    | [(.input.file_path // ""), ($rr.s | tostring), ($rr.e | tostring), ($rr.t | tostring)]
+    | . as $u | ($res[(.id // "") | tostring] // null) as $rrs
+    | select($rrs != null) | $rrs[]
+    | [($u.input.file_path // ""), (.s | tostring), (.e | tostring), (.t | tostring)]
     | @tsv' "$tp" 2>/dev/null)"
   ranges=""
   while IFS="$(printf '\t')" read -r fp s e t; do

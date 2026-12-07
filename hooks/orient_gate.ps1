@@ -10,8 +10,9 @@
 # session's last /clear (a Read before a compaction still counts). So an errored Read, a
 # one-chunk partial Read, a Read of another project's CHECKPOINT.md or of CHECKPOINT.md.bak
 # does not orient. A Read's range is the lines its tool_result actually returned, not the
-# offset/limit it asked for, so a cut-off result (it stops before the end of the file, or it
-# carries an "Output too large" / persisted-output notice) does not orient either.
+# offset/limit it asked for, so a cut-off result (it stops before the end of the file, skips
+# numbers in the middle, or carries an "Output too large" / persisted-output notice) does not
+# orient either.
 #
 # Re-issuing a blocked call does NOT pass by default: a self-judged "this is a one-shot, I can
 # skip orientation" escape is the exact shortcut the gate exists to stop. To restore the older
@@ -78,8 +79,9 @@ function Get-ReadUses([string[]]$Lines, [int]$Start) {
 }
 
 function Get-ReadReturnedRange([string[]]$Lines, [int]$From, [string]$ToolUseId) {
-    # The lines a Read's tool_result really returned, as @{ S; E; T }: first and last numbered line of
-    # the body ("N<tab>" or the older "N<arrow>" form) and T = the file's length when read
+    # The lines a Read's tool_result really returned, as a list of @{ S; E; T }: one per contiguous run
+    # of numbered lines in the body ("N<tab>" or the older "N<arrow>" form; a gap leaves the missing
+    # lines unread) and T = the file's length when read
     # (toolUseResult.file.totalLines, 0 when absent). $null when there is no successful result or the
     # body carries a persisted-output notice (a cut-off preview). A successful body with no numbered
     # line gives S=1, E=0: it covers only an empty file.
@@ -102,17 +104,24 @@ function Get-ReadReturnedRange([string[]]$Lines, [int]$From, [string]$ToolUseId)
                 $text = ''
                 if ($b.content -is [string]) { $text = $b.content }
                 else { foreach ($c in @($b.content)) { if ($null -ne $c -and $c -isnot [string] -and "$($c.type)" -eq 'text') { $text += "$($c.text)`n" } } }
+                # Contiguous runs of returned line numbers: a gap (lines 1 and 3, no 2) leaves the gap unread.
+                $runs = New-Object System.Collections.ArrayList
                 [long]$s = 0; [long]$e = 0
                 foreach ($tl in ($text -split "`r?`n")) {
                     $m = [regex]::Match($tl, $numbered)
-                    if ($m.Success) { $n = [long]$m.Groups[1].Value; if ($s -eq 0) { $s = $n }; if ($n -gt $e) { $e = $n } }
+                    if ($m.Success) {
+                        $n = [long]$m.Groups[1].Value
+                        if ($s -gt 0 -and $n -eq $e + 1) { $e = $n }
+                        else { if ($s -gt 0) { [void]$runs.Add(@($s, $e)) }; $s = $n; $e = $n }
+                    }
                     elseif ($tl.IndexOf('<persisted-output>', [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                             $tl.IndexOf('Output too large', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $null }
                 }
+                if ($s -gt 0) { [void]$runs.Add(@($s, $e)) }
                 [long]$t = 0
                 try { if ($null -ne $r.toolUseResult -and $null -ne $r.toolUseResult.file -and $null -ne $r.toolUseResult.file.totalLines) { $t = [long]$r.toolUseResult.file.totalLines } } catch { $t = 0 }
-                if ($s -eq 0) { return @{ S = [long]1; E = [long]0; T = $t } }
-                return @{ S = $s; E = $e; T = $t }
+                if ($runs.Count -eq 0) { return ,@(@{ S = [long]1; E = [long]0; T = $t }) }
+                return ,@($runs | ForEach-Object { @{ S = [long]$_[0]; E = [long]$_[1]; T = $t } })
             }
         }
         return $null
@@ -166,9 +175,9 @@ try {
             if (-not [string]::Equals($full, $want, [StringComparison]::OrdinalIgnoreCase)) { continue }
             # Range = the lines the result returned, never the requested offset/limit: a cut-off
             # result must not count as a full read.
-            $rr = Get-ReadReturnedRange $lines $u.Index $u.Id
-            if ($null -eq $rr) { continue }
-            [void]$ranges.Add([pscustomobject]@{ S = $rr.S; E = $rr.E; T = $rr.T })
+            $rrs = Get-ReadReturnedRange $lines $u.Index $u.Id
+            if ($null -eq $rrs) { continue }
+            foreach ($rr in @($rrs)) { [void]$ranges.Add([pscustomobject]@{ S = $rr.S; E = $rr.E; T = $rr.T }) }
         }
         if ($ranges.Count -gt 0) {
             [long]$total = ([IO.File]::ReadAllLines($cpPath)).Count
